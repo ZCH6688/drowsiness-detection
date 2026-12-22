@@ -23,7 +23,6 @@ static int write_all(int fd, const uint8_t *data, size_t size)
         }
         if (ret == 0)
             return -1;
-
         written += (size_t)ret;
     }
 
@@ -64,31 +63,34 @@ int ffplay_output_start(ffplay_output_t *output,
     }
 
     if (pid == 0) {
-        /* Child: ffplay reads raw RGB frames from stdin. */
         close(pipe_fd[1]);
-
         if (dup2(pipe_fd[0], STDIN_FILENO) < 0) {
             perror("ffplay: dup2");
             _exit(127);
         }
         close(pipe_fd[0]);
 
-        execlp("ffplay",
-       "ffplay",
-       "-f", "rawvideo",
-       "-pixel_format", "rgb24",
-       "-video_size", video_size,
-       "-framerate", frame_rate,
-       "-framedrop",
-       "-i", "pipe:0",
-       NULL);
+        execlp("ffplay", "ffplay",
+               "-hide_banner",
+               "-loglevel", "warning",
+               "-fflags", "nobuffer",
+               "-flags", "low_delay",
+               "-probesize", "32",
+               "-analyzeduration", "0",
+               "-framedrop",
+               "-sync", "video",
+               "-f", "rawvideo",
+               "-pixel_format", "rgb24",
+               "-video_size", video_size,
+               "-framerate", frame_rate,
+               "-i", "pipe:0",
+               NULL);
 
-       perror("execlp ffplay");
-       _exit(127);
+        perror("execlp ffplay");
+        _exit(127);
     }
 
     close(pipe_fd[0]);
-
     output->pipe_fd = pipe_fd[1];
     output->child_pid = (int)pid;
     output->width = width;
@@ -96,7 +98,7 @@ int ffplay_output_start(ffplay_output_t *output,
     output->fps = fps;
     output->started = 1;
 
-    printf("[FFPLAY] started: %dx%d RGB24 at nominal %d FPS (pid=%d)\n",
+    printf("[FFPLAY] started: %dx%d RGB24, input clock %d FPS (pid=%d)\n",
            width, height, fps, (int)pid);
     return 0;
 }
@@ -119,10 +121,10 @@ int ffplay_output_write(ffplay_output_t *output,
     }
 
     if (write_all(output->pipe_fd, rgb_data, data_size) < 0) {
-        if (errno != EPIPE)
-            perror("[FFPLAY] write");
-        else
+        if (errno == EPIPE)
             fprintf(stderr, "[FFPLAY] viewer closed the pipe\n");
+        else
+            perror("[FFPLAY] write");
         return -1;
     }
 
@@ -149,7 +151,6 @@ void ffplay_output_stop(ffplay_output_t *output)
 
         if (ret > 0 && WIFEXITED(status) && WEXITSTATUS(status) != 0)
             fprintf(stderr, "[FFPLAY] exited with status %d\n", WEXITSTATUS(status));
-
         output->child_pid = -1;
     }
 

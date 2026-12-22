@@ -17,6 +17,7 @@ LDLIBS = -L/usr/lib -lrknnrt -lpthread \
 OBJS = main.o \
        v4l2_capture.o \
        frame_queue.o \
+       display_mailbox.o \
        fatigue_detect.o \
        ffplay_output.o \
        opencv_wrapper.o \
@@ -33,6 +34,9 @@ v4l2_capture.o: v4l2_capture.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 frame_queue.o: frame_queue.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+display_mailbox.o: display_mailbox.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 fatigue_detect.o: fatigue_detect.c

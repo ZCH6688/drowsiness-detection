@@ -17,17 +17,13 @@ typedef struct {
     int started;
 } ffplay_output_t;
 
-/* Starts ffplay and connects its stdin to an RGB24 raw-video pipe. */
 int ffplay_output_start(ffplay_output_t *output,
                         int width,
                         int height,
                         int fps);
-
-/* Writes one tightly packed RGB24 frame. Returns 0 on success, -1 on failure. */
 int ffplay_output_write(ffplay_output_t *output,
                         const uint8_t *rgb_data,
                         size_t data_size);
-
 void ffplay_output_stop(ffplay_output_t *output);
 
 #ifdef __cplusplus

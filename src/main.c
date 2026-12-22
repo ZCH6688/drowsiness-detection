@@ -1,5 +1,6 @@
 #include "v4l2_capture.h"
 #include "frame_queue.h"
+#include "display_mailbox.h"
 #include "opencv_wrapper.h"
 #include "inference.h"
 #include "fatigue_detect.h"
@@ -20,26 +21,56 @@
 #define NV12_SIZE    ((size_t)IMAGE_WIDTH * IMAGE_HEIGHT * 3U / 2U)
 #define RGB_SIZE     ((size_t)IMAGE_WIDTH * IMAGE_HEIGHT * 3U)
 #define MAX_DETECTIONS 100
+#define DISPLAY_FPS 15
 
+/*
+ * 采集与推理模块使用短队列，避免处理过时帧。
+ * 显示模块采用独立的单帧信箱：新图像会替换尚未被读取的图像，
+ * 因此显示速度较慢时也不会堆积无限量的待处理数据。
+ */
 typedef struct {
     v4l2_capture_t camera;
     frame_queue_t queue;
+    display_mailbox_t display_mailbox;
     inference_context inference;
     ffplay_output_t viewer;
+
     atomic_int stop_requested;
+    atomic_int display_enabled;
+    atomic_ullong capture_frames;
+    atomic_ullong inference_frames;
+    atomic_ullong display_frames;
+    atomic_ullong display_write_total_us;
+    atomic_ullong display_write_max_us;
 } app_context_t;
 
 static volatile sig_atomic_t g_signal_stop = 0;
 
-static uint64_t monotonic_ms(void)
+static uint64_t monotonic_us(void)
 {
     struct timespec ts;
 
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
         return 0;
 
-    return (uint64_t)ts.tv_sec * 1000ULL +
-           (uint64_t)ts.tv_nsec / 1000000ULL;
+    return (uint64_t)ts.tv_sec * 1000000ULL +
+           (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static uint64_t monotonic_ms(void)
+{
+    return monotonic_us() / 1000ULL;
+}
+
+static void update_atomic_max(atomic_ullong *value, uint64_t candidate)
+{
+    unsigned long long old = atomic_load(value);
+
+    while (old < candidate &&
+           !atomic_compare_exchange_weak(value, &old,
+                                         (unsigned long long)candidate)) {
+        /* old is refreshed by the failed compare/exchange. */
+    }
 }
 
 static void handle_signal(int signo)
@@ -51,9 +82,8 @@ static void handle_signal(int signo)
 static void *capture_thread_func(void *arg)
 {
     app_context_t *app = (app_context_t *)arg;
-    uint8_t *capture_buffer = NULL;
+    uint8_t *capture_buffer = malloc(NV12_SIZE);
 
-    capture_buffer = malloc(NV12_SIZE);
     if (!capture_buffer) {
         perror("capture thread malloc");
         atomic_store(&app->stop_requested, 1);
@@ -63,8 +93,7 @@ static void *capture_thread_func(void *arg)
 
     printf("[CAPTURE] thread started\n");
 
-    while (!g_signal_stop &&
-           !atomic_load(&app->stop_requested)) {
+    while (!g_signal_stop && !atomic_load(&app->stop_requested)) {
         uint64_t timestamp_ms = 0;
         unsigned int sequence = 0;
         int ret;
@@ -75,15 +104,16 @@ static void *capture_thread_func(void *arg)
                                 500,
                                 &timestamp_ms,
                                 &sequence);
-
         if (ret == 0)
             continue;
 
         if (ret < 0) {
-            fprintf(stderr, "[CAPTURE] camera read failed\n");
+            fprintf(stderr, "[CAPTURE] camera read failed; stopping pipeline\n");
             atomic_store(&app->stop_requested, 1);
             break;
         }
+
+        atomic_fetch_add(&app->capture_frames, 1);
 
         {
             video_frame_info_t info;
@@ -98,7 +128,7 @@ static void *capture_thread_func(void *arg)
             info.timestamp_ms = timestamp_ms;
 
             if (frame_queue_push(&app->queue, capture_buffer, &info) < 0) {
-                if (!g_signal_stop)
+                if (!g_signal_stop && !atomic_load(&app->stop_requested))
                     fprintf(stderr, "[CAPTURE] frame queue push failed\n");
                 break;
             }
@@ -111,26 +141,96 @@ static void *capture_thread_func(void *arg)
     return NULL;
 }
 
-static void print_detections(const detection_t *detections, int count)
+static void *display_thread_func(void *arg)
 {
-    static const char *class_names[] = {
-        "eye_open", "eye_closed", "mouth_open"
-    };
-    int i;
+    app_context_t *app = (app_context_t *)arg;
+    uint8_t *display_buffer = malloc(RGB_SIZE);
 
-    for (i = 0; i < count; ++i) {
-        int id = detections[i].class_id;
-        const char *name = (id >= 0 && id < 3) ?
-                           class_names[id] : "unknown";
-
-        printf("  %-10s conf=%.3f box=[%.1f, %.1f, %.1f, %.1f]\n",
-               name,
-               detections[i].confidence,
-               detections[i].x1,
-               detections[i].y1,
-               detections[i].x2,
-               detections[i].y2);
+    if (!display_buffer) {
+        perror("display thread malloc");
+        atomic_store(&app->display_enabled, 0);
+        return NULL;
     }
+
+    printf("[DISPLAY] thread started\n");
+
+    for (;;) {
+        int ret;
+        uint64_t start_us;
+        uint64_t elapsed_us;
+
+        ret = display_mailbox_take(&app->display_mailbox,
+                                   display_buffer,
+                                   RGB_SIZE);
+        if (ret == 0)
+            break;
+        if (ret < 0) {
+            fprintf(stderr, "[DISPLAY] mailbox read failed\n");
+            break;
+        }
+
+        start_us = monotonic_us();
+        ret = ffplay_output_write(&app->viewer, display_buffer, RGB_SIZE);
+        elapsed_us = monotonic_us() - start_us;
+
+        if (ret < 0) {
+            fprintf(stderr, "[DISPLAY] ffplay write failed; display is disabled\n");
+            atomic_store(&app->display_enabled, 0);
+            break;
+        }
+
+        atomic_fetch_add(&app->display_frames, 1);
+        atomic_fetch_add(&app->display_write_total_us, elapsed_us);
+        update_atomic_max(&app->display_write_max_us, elapsed_us);
+    }
+
+    free(display_buffer);
+    printf("[DISPLAY] thread stopped\n");
+    return NULL;
+}
+
+static void print_periodic_stats(app_context_t *app,
+                                 uint64_t *last_report_ms,
+                                 uint64_t *last_capture,
+                                 uint64_t *last_inference,
+                                 uint64_t *last_display)
+{
+    uint64_t now = monotonic_ms();
+    uint64_t capture_total;
+    uint64_t inference_total;
+    uint64_t display_total;
+    uint64_t write_total;
+    uint64_t write_avg_us;
+    uint64_t write_max_us;
+    uint64_t elapsed_ms;
+
+    if (now - *last_report_ms < 1000ULL)
+        return;
+
+    elapsed_ms = now - *last_report_ms;
+    capture_total = atomic_load(&app->capture_frames);
+    inference_total = atomic_load(&app->inference_frames);
+    display_total = atomic_load(&app->display_frames);
+    write_total = atomic_load(&app->display_write_total_us);
+    write_max_us = atomic_load(&app->display_write_max_us);
+
+    write_avg_us = display_total ? write_total / display_total : 0;
+
+    printf("\n[STATS] capture=%.1f FPS, inference=%.1f FPS, display=%.1f FPS, "
+           "display_write_avg=%.2f ms, display_write_max=%.2f ms, "
+           "capture_queue_dropped=%llu, display_overwritten=%llu\n",
+           (double)(capture_total - *last_capture) * 1000.0 / elapsed_ms,
+           (double)(inference_total - *last_inference) * 1000.0 / elapsed_ms,
+           (double)(display_total - *last_display) * 1000.0 / elapsed_ms,
+           (double)write_avg_us / 1000.0,
+           (double)write_max_us / 1000.0,
+           (unsigned long long)frame_queue_get_dropped(&app->queue),
+           (unsigned long long)display_mailbox_get_overwritten(&app->display_mailbox));
+
+    *last_report_ms = now;
+    *last_capture = capture_total;
+    *last_inference = inference_total;
+    *last_display = display_total;
 }
 
 static void *inference_thread_func(void *arg)
@@ -140,15 +240,19 @@ static void *inference_thread_func(void *arg)
     uint8_t *rgb_buffer = NULL;
     detection_t *detections = NULL;
     fatigue_detector_t fatigue_detector;
-    uint64_t processed_frames = 0;
     uint64_t last_report_ms = monotonic_ms();
+    uint64_t last_capture = atomic_load(&app->capture_frames);
+    uint64_t last_inference = atomic_load(&app->inference_frames);
+    uint64_t last_display = atomic_load(&app->display_frames);
 
     nv12_buffer = malloc(NV12_SIZE);
     rgb_buffer = malloc(RGB_SIZE);
     detections = calloc(MAX_DETECTIONS, sizeof(*detections));
 
     if (!nv12_buffer || !rgb_buffer || !detections) {
-        fprintf(stderr, "[INFERENCE] buffer allocation failed\n");
+        fprintf(stderr, "[INFERENCE] buffer allocation failed; stopping pipeline\n");
+        atomic_store(&app->stop_requested, 1);
+        frame_queue_close(&app->queue);
         goto out;
     }
 
@@ -166,11 +270,12 @@ static void *inference_thread_func(void *arg)
                                   nv12_buffer,
                                   NV12_SIZE,
                                   &frame_info);
-
         if (pop_ret == 0)
             break;
         if (pop_ret < 0) {
             fprintf(stderr, "[INFERENCE] frame queue pop failed\n");
+            atomic_store(&app->stop_requested, 1);
+            frame_queue_close(&app->queue);
             break;
         }
 
@@ -199,24 +304,6 @@ static void *inference_thread_func(void *arg)
                               frame_info.timestamp_ms,
                               &fatigue_result);
 
-        processed_frames++;
-
-        printf("\n[FRAME] seq=%u processed=%llu detections=%d state=%s\n",
-               frame_info.sequence,
-               (unsigned long long)processed_frames,
-               detection_count,
-               fatigue_state_name(fatigue_result.state));
-
-        print_detections(detections, detection_count);
-
-        if (fatigue_result.eye_closed_duration_ms > 0 ||
-            fatigue_result.mouth_open_duration_ms > 0) {
-            printf("  eye_closed_duration=%llu ms, mouth_open_duration=%llu ms\n",
-                   (unsigned long long)fatigue_result.eye_closed_duration_ms,
-                   (unsigned long long)fatigue_result.mouth_open_duration_ms);
-        }
-
-        /* Draw on the RGB frame only after inference has consumed the input. */
         {
             char overlay_text[160];
             snprintf(overlay_text, sizeof(overlay_text),
@@ -232,31 +319,28 @@ static void *inference_thread_func(void *arg)
                                            detection_count,
                                            overlay_text) < 0) {
                 fprintf(stderr, "[DISPLAY] draw detections failed\n");
-            } else if (app->viewer.started &&
-                       ffplay_output_write(&app->viewer,
-                                           rgb_buffer,
-                                           RGB_SIZE) < 0) {
-                fprintf(stderr, "[DISPLAY] ffplay output disabled; inference continues\n");
-                ffplay_output_stop(&app->viewer);
+            } else if (atomic_load(&app->display_enabled)) {
+                /* Copy only the newest completed frame into the display mailbox. */
+                if (display_mailbox_publish(&app->display_mailbox,
+                                            rgb_buffer,
+                                            RGB_SIZE) < 0) {
+                    atomic_store(&app->display_enabled, 0);
+                }
             }
         }
 
-        {
-            uint64_t now = monotonic_ms();
-            if (now - last_report_ms >= 5000ULL) {
-                printf("[STATS] processed=%llu queue_dropped=%llu\n",
-                       (unsigned long long)processed_frames,
-                       (unsigned long long)frame_queue_get_dropped(&app->queue));
-                last_report_ms = now;
-            }
-        }
+        atomic_fetch_add(&app->inference_frames, 1);
+        print_periodic_stats(app,
+                             &last_report_ms,
+                             &last_capture,
+                             &last_inference,
+                             &last_display);
     }
 
 out:
     free(nv12_buffer);
     free(rgb_buffer);
     free(detections);
-
     printf("[INFERENCE] thread stopped\n");
     return NULL;
 }
@@ -266,8 +350,13 @@ int main(int argc, char **argv)
     app_context_t app;
     pthread_t capture_thread;
     pthread_t inference_thread;
-    int capture_thread_created = 0;
-    int inference_thread_created = 0;
+    pthread_t display_thread;
+    int capture_created = 0;
+    int inference_created = 0;
+    int display_created = 0;
+    int queue_initialized = 0;
+    int mailbox_initialized = 0;
+    int inference_initialized = 0;
     const char *model_path = "../model/drowsy_v4.rknn";
     const char *device = CAMERA_DEVICE;
     int exit_code = EXIT_FAILURE;
@@ -279,85 +368,129 @@ int main(int argc, char **argv)
 
     memset(&app, 0, sizeof(app));
     app.camera.fd = -1;
+    app.viewer.pipe_fd = -1;
+    app.viewer.child_pid = -1;
     atomic_init(&app.stop_requested, 0);
+    atomic_init(&app.display_enabled, 0);
+    atomic_init(&app.capture_frames, 0);
+    atomic_init(&app.inference_frames, 0);
+    atomic_init(&app.display_frames, 0);
+    atomic_init(&app.display_write_total_us, 0);
+    atomic_init(&app.display_write_max_us, 0);
 
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
-    /* If ffplay is closed independently, write() should return EPIPE, not kill us. */
     signal(SIGPIPE, SIG_IGN);
 
     printf("========================================\n");
     printf(" Driver Drowsiness Detection\n");
-    printf(" Dual-thread V4L2 + RKNN pipeline\n");
+    printf(" V4L2 + RKNN + asynchronous display\n");
     printf("========================================\n");
     printf("Model : %s\n", model_path);
     printf("Camera: %s\n", device);
 
-    /* Start ffplay before opening camera/RKNN resources, so the child does not inherit them. */
-    if (ffplay_output_start(&app.viewer, IMAGE_WIDTH, IMAGE_HEIGHT, 15) < 0)
-        fprintf(stderr, "[FFPLAY] could not start viewer; continuing without display\n");
+    /* Start ffplay before opening camera/RKNN resources. */
+    if (ffplay_output_start(&app.viewer,
+                            IMAGE_WIDTH,
+                            IMAGE_HEIGHT,
+                            DISPLAY_FPS) == 0) {
+        if (display_mailbox_init(&app.display_mailbox, RGB_SIZE) == 0) {
+            mailbox_initialized = 1;
+            atomic_store(&app.display_enabled, 1);
+        } else {
+            fprintf(stderr, "[DISPLAY] mailbox init failed; running without display\n");
+            ffplay_output_stop(&app.viewer);
+        }
+    } else {
+        fprintf(stderr, "[DISPLAY] ffplay unavailable; running without display\n");
+    }
 
     if (v4l2_capture_init(&app.camera,
-                         device,
-                         IMAGE_WIDTH,
-                         IMAGE_HEIGHT) < 0) {
+                          device,
+                          IMAGE_WIDTH,
+                          IMAGE_HEIGHT) < 0)
         goto cleanup;
-    }
 
     if (frame_queue_init(&app.queue, NV12_SIZE) < 0) {
         fprintf(stderr, "frame queue initialization failed\n");
         goto cleanup;
     }
+    queue_initialized = 1;
 
     if (inference_init(&app.inference, model_path) < 0) {
         fprintf(stderr, "RKNN initialization failed\n");
-        goto cleanup_queue;
+        goto cleanup;
+    }
+    inference_initialized = 1;
+
+    if (atomic_load(&app.display_enabled)) {
+        if (pthread_create(&display_thread, NULL,
+                           display_thread_func, &app) == 0) {
+            display_created = 1;
+        } else {
+            fprintf(stderr, "[DISPLAY] thread creation failed; running without display\n");
+            atomic_store(&app.display_enabled, 0);
+            display_mailbox_close(&app.display_mailbox);
+        }
     }
 
     if (pthread_create(&inference_thread, NULL,
                        inference_thread_func, &app) != 0) {
-        perror("pthread_create inference");
-        goto cleanup_inference;
+        fprintf(stderr, "pthread_create inference failed\n");
+        frame_queue_close(&app.queue);
+        goto shutdown_threads;
     }
-    inference_thread_created = 1;
+    inference_created = 1;
 
     if (pthread_create(&capture_thread, NULL,
                        capture_thread_func, &app) != 0) {
-        perror("pthread_create capture");
+        fprintf(stderr, "pthread_create capture failed\n");
         atomic_store(&app.stop_requested, 1);
         frame_queue_close(&app.queue);
-        goto join_threads;
+    } else {
+        capture_created = 1;
+        printf("System running. Press Ctrl+C to stop.\n");
     }
-    capture_thread_created = 1;
 
-    printf("System running. Press Ctrl+C to stop.\n");
-
-    pthread_join(capture_thread, NULL);
-    capture_thread_created = 0;
-
-    /* Capture thread closes the queue; inference drains remaining frames. */
-    pthread_join(inference_thread, NULL);
-    inference_thread_created = 0;
-
-    exit_code = EXIT_SUCCESS;
-
-join_threads:
-    if (capture_thread_created) {
-        g_signal_stop = 1;
+    if (capture_created) {
         pthread_join(capture_thread, NULL);
+        capture_created = 0;
     }
-    if (inference_thread_created) {
+    frame_queue_close(&app.queue);
+
+    if (inference_created) {
+        pthread_join(inference_thread, NULL);
+        inference_created = 0;
+    }
+
+    exit_code = atomic_load(&app.stop_requested) ? EXIT_FAILURE : EXIT_SUCCESS;
+
+shutdown_threads:
+    if (capture_created) {
+        atomic_store(&app.stop_requested, 1);
+        pthread_join(capture_thread, NULL);
+        capture_created = 0;
+    }
+    if (inference_created) {
         frame_queue_close(&app.queue);
         pthread_join(inference_thread, NULL);
+        inference_created = 0;
+    }
+    if (mailbox_initialized)
+        display_mailbox_close(&app.display_mailbox);
+    if (display_created) {
+        pthread_join(display_thread, NULL);
+        display_created = 0;
     }
 
-cleanup_inference:
-    inference_release(&app.inference);
-
-cleanup_queue:
-    frame_queue_release(&app.queue);
-
 cleanup:
+    atomic_store(&app.display_enabled, 0);
+    if (mailbox_initialized)
+        display_mailbox_release(&app.display_mailbox);
+    if (inference_initialized)
+        inference_release(&app.inference);
+    if (queue_initialized)
+        frame_queue_release(&app.queue);
     ffplay_output_stop(&app.viewer);
     v4l2_capture_release(&app.camera);
     printf("Application exited.\n");
