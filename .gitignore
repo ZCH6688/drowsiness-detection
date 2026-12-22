@@ -1,0 +1,25 @@
+# 编译生成的可执行文件
+src/rknn_test
+src/test
+src/drowsiness_test
+
+# 测试数据
+*.yuv
+*.png
+*.jpg
+*.jpeg
+
+# 编译中间文件
+*.o
+*.a
+
+# 构建目录
+build/
+out/
+
+# 编辑器配置
+.vscode/
+.idea/
+
+# 日志
+*.log
