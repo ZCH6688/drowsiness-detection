@@ -1,7 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include "inference.h"
 
@@ -63,7 +62,7 @@ int inference_init(inference_context *handle,
         load_model(model_path, &model_size);
 
     if (model_data == NULL) {
-        printf("Load model failed!\n");
+        fprintf(stderr, "Load model failed!\n");
         return -1;
     }
 
@@ -78,7 +77,7 @@ int inference_init(inference_context *handle,
     free(model_data);
 
     if (ret < 0) {
-        printf("rknn_init failed: %d\n", ret);
+        fprintf(stderr, "rknn_init failed: %d\n", ret);
         return -1;
     }
 
@@ -106,8 +105,8 @@ int inference_run(inference_context *handle,
         INPUT_WIDTH * INPUT_HEIGHT * INPUT_CHANNELS;
 
     if (rgb_size != expected_size) {
-        printf("RGB size error: %zu, expected: %zu\n",
-               rgb_size, expected_size);
+        fprintf(stderr, "RGB size error: %zu, expected: %zu\n",
+                rgb_size, expected_size);
         return -1;
     }
 
@@ -125,29 +124,17 @@ int inference_run(inference_context *handle,
     int ret = rknn_inputs_set(handle->ctx, 1, &input);
 
     if (ret < 0) {
-        printf("rknn_inputs_set failed: %d\n", ret);
+        fprintf(stderr, "rknn_inputs_set failed: %d\n", ret);
         return -1;
     }
 
     // 2. 执行 NPU 推理
-    struct timespec start, end;
-
-    clock_gettime(CLOCK_MONOTONIC, &start);
-
     ret = rknn_run(handle->ctx, NULL);
 
-    clock_gettime(CLOCK_MONOTONIC, &end);
-
     if (ret < 0) {
-        printf("rknn_run failed: %d\n", ret);
+        fprintf(stderr, "rknn_run failed: %d\n", ret);
         return -1;
     }
-
-    double elapsed_ms =
-        (end.tv_sec - start.tv_sec) * 1000.0 +
-        (end.tv_nsec - start.tv_nsec) / 1000000.0;
-
-    printf("Inference time: %.3f ms\n", elapsed_ms);
 
     // 3. 获取模型输出
     rknn_output output;
@@ -160,18 +147,13 @@ int inference_run(inference_context *handle,
     ret = rknn_outputs_get(handle->ctx, 1, &output, NULL);
 
     if (ret < 0) {
-        printf("rknn_outputs_get failed: %d\n", ret);
+        fprintf(stderr, "rknn_outputs_get failed: %d\n", ret);
         return -1;
     }
-
-    printf("\n========== RKNN Output ==========\n");
-    printf("Output size: %u bytes\n", output.size);
 
     float *out_data = (float *)output.buf;
 
     size_t float_count = output.size / sizeof(float);
-
-    printf("Float count: %zu\n", float_count);
 
     // 4. YOLO 后处理
     int detection_count = yolo_postprocess(
@@ -185,11 +167,9 @@ int inference_run(inference_context *handle,
     rknn_outputs_release(handle->ctx, 1, &output);
 
     if (detection_count < 0) {
-        printf("YOLO postprocess failed!\n");
+        fprintf(stderr, "YOLO postprocess failed!\n");
         return -1;
     }
-
-    printf("Detection count: %d\n", detection_count);
 
     return detection_count;
 }

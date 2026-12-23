@@ -86,7 +86,7 @@ int yolo_postprocess(const float *output,
 
     if (output_count !=
         YOLO_OUTPUT_CHANNELS * YOLO_CANDIDATE_COUNT) {
-        printf("YOLO output size error: %zu\n", output_count);
+        fprintf(stderr, "YOLO output size error: %zu\n", output_count);
         return -1;
     }
 
@@ -154,9 +154,6 @@ int yolo_postprocess(const float *output,
 
         candidate_count++;
     }
-
-    printf("Candidates after confidence filtering: %d\n",
-           candidate_count);
 
     /*
      * 第二阶段：

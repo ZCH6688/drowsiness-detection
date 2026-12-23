@@ -33,7 +33,8 @@ int display_mailbox_init(display_mailbox_t *mailbox, size_t frame_size)
 
 int display_mailbox_publish(display_mailbox_t *mailbox,
                             const uint8_t *frame,
-                            size_t frame_size)
+                            size_t frame_size,
+                            uint64_t timestamp_ms)
 {
     if (!mailbox || !mailbox->initialized || !frame ||
         frame_size != mailbox->frame_size)
@@ -49,6 +50,7 @@ int display_mailbox_publish(display_mailbox_t *mailbox,
         mailbox->overwritten_frames++;
 
     memcpy(mailbox->data, frame, frame_size);
+    mailbox->timestamp_ms = timestamp_ms;
     mailbox->pending = 1;
     pthread_cond_signal(&mailbox->cond);
     pthread_mutex_unlock(&mailbox->mutex);
@@ -57,7 +59,8 @@ int display_mailbox_publish(display_mailbox_t *mailbox,
 
 int display_mailbox_take(display_mailbox_t *mailbox,
                          uint8_t *dst,
-                         size_t dst_capacity)
+                         size_t dst_capacity,
+                         uint64_t *timestamp_ms)
 {
     if (!mailbox || !mailbox->initialized || !dst ||
         dst_capacity < mailbox->frame_size)
@@ -73,6 +76,8 @@ int display_mailbox_take(display_mailbox_t *mailbox,
     }
 
     memcpy(dst, mailbox->data, mailbox->frame_size);
+    if (timestamp_ms)
+        *timestamp_ms = mailbox->timestamp_ms;
     mailbox->pending = 0;
     pthread_mutex_unlock(&mailbox->mutex);
     return 1;

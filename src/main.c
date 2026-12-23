@@ -4,7 +4,7 @@
 #include "opencv_wrapper.h"
 #include "inference.h"
 #include "fatigue_detect.h"
-#include "ffplay_output.h"
+#include "sdl_output.h"
 
 #include <pthread.h>
 #include <signal.h>
@@ -21,19 +21,18 @@
 #define NV12_SIZE    ((size_t)IMAGE_WIDTH * IMAGE_HEIGHT * 3U / 2U)
 #define RGB_SIZE     ((size_t)IMAGE_WIDTH * IMAGE_HEIGHT * 3U)
 #define MAX_DETECTIONS 100
-#define DISPLAY_FPS 15
 
 /*
- * 采集与推理模块使用短队列，避免处理过时帧。
- * 显示模块采用独立的单帧信箱：新图像会替换尚未被读取的图像，
- * 因此显示速度较慢时也不会堆积无限量的待处理数据。
+ * 采集与推理模块只保留最新一帧，避免处理过时帧。
+ * 显示模块采用独立的单帧信箱和 SDL2 窗口：新图像会替换尚未被显示的
+ * 图像，窗口只呈现最新一帧，不维护会不断积压的播放队列。
  */
 typedef struct {
     v4l2_capture_t camera;
     frame_queue_t queue;
     display_mailbox_t display_mailbox;
     inference_context inference;
-    ffplay_output_t viewer;
+    sdl_output_t viewer;
 
     atomic_int stop_requested;
     atomic_int display_enabled;
@@ -42,6 +41,8 @@ typedef struct {
     atomic_ullong display_frames;
     atomic_ullong display_write_total_us;
     atomic_ullong display_write_max_us;
+    atomic_ullong display_age_total_ms;
+    atomic_ullong display_age_max_ms;
 } app_context_t;
 
 static volatile sig_atomic_t g_signal_stop = 0;
@@ -154,14 +155,33 @@ static void *display_thread_func(void *arg)
 
     printf("[DISPLAY] thread started\n");
 
+    if (sdl_output_start(&app->viewer, IMAGE_WIDTH, IMAGE_HEIGHT) < 0) {
+        fprintf(stderr, "[DISPLAY] SDL window unavailable; running without display\n");
+        atomic_store(&app->display_enabled, 0);
+        free(display_buffer);
+        printf("[DISPLAY] thread stopped\n");
+        return NULL;
+    }
+
     for (;;) {
         int ret;
         uint64_t start_us;
         uint64_t elapsed_us;
+        uint64_t frame_timestamp_ms = 0;
+        uint64_t age_ms;
+
+        if (sdl_output_should_close(&app->viewer)) {
+            printf("[DISPLAY] window close requested; stopping pipeline\n");
+            atomic_store(&app->display_enabled, 0);
+            atomic_store(&app->stop_requested, 1);
+            frame_queue_close(&app->queue);
+            break;
+        }
 
         ret = display_mailbox_take(&app->display_mailbox,
                                    display_buffer,
-                                   RGB_SIZE);
+                                   RGB_SIZE,
+                                   &frame_timestamp_ms);
         if (ret == 0)
             break;
         if (ret < 0) {
@@ -169,21 +189,44 @@ static void *display_thread_func(void *arg)
             break;
         }
 
+        /* The close event may have arrived while we were waiting for a frame. */
+        if (sdl_output_should_close(&app->viewer)) {
+            printf("[DISPLAY] window close requested; stopping pipeline\n");
+            atomic_store(&app->display_enabled, 0);
+            atomic_store(&app->stop_requested, 1);
+            frame_queue_close(&app->queue);
+            break;
+        }
+
         start_us = monotonic_us();
-        ret = ffplay_output_write(&app->viewer, display_buffer, RGB_SIZE);
+        ret = sdl_output_present(&app->viewer, display_buffer, RGB_SIZE);
         elapsed_us = monotonic_us() - start_us;
 
         if (ret < 0) {
-            fprintf(stderr, "[DISPLAY] ffplay write failed; display is disabled\n");
+            fprintf(stderr, "[DISPLAY] SDL present failed; display is disabled\n");
             atomic_store(&app->display_enabled, 0);
             break;
         }
 
-        atomic_fetch_add(&app->display_frames, 1);
+        age_ms = monotonic_ms() - frame_timestamp_ms;
+        {
+            unsigned long long previous_display_frames =
+                atomic_fetch_add(&app->display_frames, 1);
+
+            /*
+             * The first frame may have waited for SDL window setup.
+             * Leave that warm-up frame out of the latency statistics.
+             */
+            if (previous_display_frames > 0) {
+                atomic_fetch_add(&app->display_age_total_ms, age_ms);
+                update_atomic_max(&app->display_age_max_ms, age_ms);
+            }
+        }
         atomic_fetch_add(&app->display_write_total_us, elapsed_us);
         update_atomic_max(&app->display_write_max_us, elapsed_us);
     }
 
+    sdl_output_stop(&app->viewer);
     free(display_buffer);
     printf("[DISPLAY] thread stopped\n");
     return NULL;
@@ -202,6 +245,8 @@ static void print_periodic_stats(app_context_t *app,
     uint64_t write_total;
     uint64_t write_avg_us;
     uint64_t write_max_us;
+    uint64_t age_total_ms;
+    uint64_t age_max_ms;
     uint64_t elapsed_ms;
 
     if (now - *last_report_ms < 1000ULL)
@@ -213,17 +258,23 @@ static void print_periodic_stats(app_context_t *app,
     display_total = atomic_load(&app->display_frames);
     write_total = atomic_load(&app->display_write_total_us);
     write_max_us = atomic_load(&app->display_write_max_us);
+    age_total_ms = atomic_load(&app->display_age_total_ms);
+    age_max_ms = atomic_load(&app->display_age_max_ms);
 
     write_avg_us = display_total ? write_total / display_total : 0;
 
     printf("\n[STATS] capture=%.1f FPS, inference=%.1f FPS, display=%.1f FPS, "
            "display_write_avg=%.2f ms, display_write_max=%.2f ms, "
+           "display_age_avg=%.1f ms, display_age_max=%.1f ms, "
            "capture_queue_dropped=%llu, display_overwritten=%llu\n",
            (double)(capture_total - *last_capture) * 1000.0 / elapsed_ms,
            (double)(inference_total - *last_inference) * 1000.0 / elapsed_ms,
            (double)(display_total - *last_display) * 1000.0 / elapsed_ms,
            (double)write_avg_us / 1000.0,
            (double)write_max_us / 1000.0,
+           display_total > 1 ?
+               (double)age_total_ms / (double)(display_total - 1) : 0.0,
+           (double)age_max_ms,
            (unsigned long long)frame_queue_get_dropped(&app->queue),
            (unsigned long long)display_mailbox_get_overwritten(&app->display_mailbox));
 
@@ -323,7 +374,8 @@ static void *inference_thread_func(void *arg)
                 /* Copy only the newest completed frame into the display mailbox. */
                 if (display_mailbox_publish(&app->display_mailbox,
                                             rgb_buffer,
-                                            RGB_SIZE) < 0) {
+                                            RGB_SIZE,
+                                            frame_info.timestamp_ms) < 0) {
                     atomic_store(&app->display_enabled, 0);
                 }
             }
@@ -368,8 +420,6 @@ int main(int argc, char **argv)
 
     memset(&app, 0, sizeof(app));
     app.camera.fd = -1;
-    app.viewer.pipe_fd = -1;
-    app.viewer.child_pid = -1;
     atomic_init(&app.stop_requested, 0);
     atomic_init(&app.display_enabled, 0);
     atomic_init(&app.capture_frames, 0);
@@ -377,6 +427,8 @@ int main(int argc, char **argv)
     atomic_init(&app.display_frames, 0);
     atomic_init(&app.display_write_total_us, 0);
     atomic_init(&app.display_write_max_us, 0);
+    atomic_init(&app.display_age_total_ms, 0);
+    atomic_init(&app.display_age_max_ms, 0);
 
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
@@ -384,25 +436,16 @@ int main(int argc, char **argv)
 
     printf("========================================\n");
     printf(" Driver Drowsiness Detection\n");
-    printf(" V4L2 + RKNN + asynchronous display\n");
+    printf(" V4L2 + RKNN + low-latency SDL display\n");
     printf("========================================\n");
     printf("Model : %s\n", model_path);
     printf("Camera: %s\n", device);
 
-    /* Start ffplay before opening camera/RKNN resources. */
-    if (ffplay_output_start(&app.viewer,
-                            IMAGE_WIDTH,
-                            IMAGE_HEIGHT,
-                            DISPLAY_FPS) == 0) {
-        if (display_mailbox_init(&app.display_mailbox, RGB_SIZE) == 0) {
-            mailbox_initialized = 1;
-            atomic_store(&app.display_enabled, 1);
-        } else {
-            fprintf(stderr, "[DISPLAY] mailbox init failed; running without display\n");
-            ffplay_output_stop(&app.viewer);
-        }
+    if (display_mailbox_init(&app.display_mailbox, RGB_SIZE) == 0) {
+        mailbox_initialized = 1;
+        atomic_store(&app.display_enabled, 1);
     } else {
-        fprintf(stderr, "[DISPLAY] ffplay unavailable; running without display\n");
+        fprintf(stderr, "[DISPLAY] mailbox init failed; running without display\n");
     }
 
     if (v4l2_capture_init(&app.camera,
@@ -491,7 +534,6 @@ cleanup:
         inference_release(&app.inference);
     if (queue_initialized)
         frame_queue_release(&app.queue);
-    ffplay_output_stop(&app.viewer);
     v4l2_capture_release(&app.camera);
     printf("Application exited.\n");
     return exit_code;
